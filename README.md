@@ -1,6 +1,18 @@
-<img src="https://avatars.githubusercontent.com/u/53193414?s=200&v=4" alt="ImmortalWrt logo" width="140" height="140" align="right">
+# 项目介绍  
+基于Heroicus的ZWRT仓库合入FanchmWrt patch，G100S-17N3纯净版仓库地址 [https://github.com/Heroicus/ZWRT-G100S](https://github.com/Heroicus/ZWRT-G100S)  
+FanchmWrt项目地址 [https://github.com/fanchmwrt/fanchmwrt](https://github.com/fanchmwrt/fanchmwrt)    
+# 项目特色  
+- 支持所有ZWRT中的pon驱动和应用  
+- 支持FanchmWrt中的应用过滤、上网控制、流量统计、终端管理、会话数统计、FanchmWrt主题、harbor文件管理等
 
-# ImmortalWrt for ZTE ZX279133 / ZX279132
+# 使用协议   
+遵循原始项目的开源协议：  
+[https://github.com/Heroicus/ZWRT-G100S](https://github.com/Heroicus/ZWRT-G100S)   
+[https://github.com/fanchmwrt/fanchmwrt](https://github.com/fanchmwrt/fanchmwrt)    
+
+# 原始仓库说明： 
+
+## ImmortalWrt for ZTE ZX279133 / ZX279132
 
 基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `v25.12.1` 与 **Linux 7.3.7** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 路由与光猫家族的开源统一适配分支。
 
