@@ -9,11 +9,17 @@
 #include "fwx_client.h"
 #include "fwx_client_identity.h"
 
+enum client_identity_pending {
+	IDENTITY_NEED_BRAND = 1 << 0,
+	IDENTITY_NEED_OS = 1 << 1,
+	IDENTITY_CHECK_ANDROID = 1 << 2,
+};
+
 static const struct client_brand_rule client_brand_rules[] = {
-	{ "Apple", CLIENT_IDENTITY_MATCH_UA, "iPhone" },
+	{ "Apple", CLIENT_IDENTITY_MATCH_HOST, "captive.apple.com" },
 	{ "Honor", CLIENT_IDENTITY_MATCH_UA, "HONOR" },
 	{ "Huawei", CLIENT_IDENTITY_MATCH_UA, "HUAWEI" },
-	{ "Redmi", CLIENT_IDENTITY_MATCH_UA, "Redmi" },
+	{ "Xiaomi", CLIENT_IDENTITY_MATCH_UA, "Redmi" },
 	{ "Xiaomi", CLIENT_IDENTITY_MATCH_UA, "Xiaomi" },
 	{ "OnePlus", CLIENT_IDENTITY_MATCH_UA, "ONEPLUS" },
 	{ "Realme", CLIENT_IDENTITY_MATCH_UA, "realme" },
@@ -22,6 +28,12 @@ static const struct client_brand_rule client_brand_rules[] = {
 	{ "Vivo", CLIENT_IDENTITY_MATCH_UA, "vivo" },
 	{ "Samsung", CLIENT_IDENTITY_MATCH_UA, "SAMSUNG" },
 	{ "Google", CLIENT_IDENTITY_MATCH_UA, "Pixel " },
+	{ "Xiaomi", CLIENT_IDENTITY_MATCH_HOST, "connect.rom.miui.com", .uri = CLIENT_PROBE_URI },
+	{ "Huawei", CLIENT_IDENTITY_MATCH_HOST, "connectivitycheck.platform.hicloud.com", .uri = CLIENT_PROBE_URI },
+	{ "Vivo", CLIENT_IDENTITY_MATCH_HOST, "wifi.vivo.com.cn", .uri = CLIENT_PROBE_URI },
+	{ "Samsung", CLIENT_IDENTITY_MATCH_HOST, "connectivity.samsung.com.cn", .uri = CLIENT_PROBE_URI },
+	/* AOSP also uses this endpoint. Keep explicit UA matches ahead of it. */
+	{ "LG", CLIENT_IDENTITY_MATCH_HOST, "connectivitycheck.gstatic.com", .uri = CLIENT_PROBE_URI },
 };
 
 static int client_identity_contains(const char *data, int len, const char *keyword)
@@ -88,8 +100,14 @@ void client_identity_get_snapshot(const struct af_client_info *client,
 		return;
 	memcpy(snapshot->mac, client->mac, ETH_ALEN);
 	snapshot->create_jiffies = client->create_jiffies;
-	snapshot->pending = (!client->identity.brand || !client->identity.os) &&
-		client_identity_window_remaining(client->create_jiffies);
+	if (!client_identity_window_remaining(client->create_jiffies))
+		return;
+	if (!client->identity.brand)
+		snapshot->pending |= IDENTITY_NEED_BRAND;
+	if (!client->identity.os)
+		snapshot->pending |= IDENTITY_NEED_OS;
+	else if (!strcmp(client->identity.os, "linux"))
+		snapshot->pending |= IDENTITY_CHECK_ANDROID;
 }
 
 static enum client_identity_source
@@ -111,9 +129,20 @@ client_identity_match_rule(const struct client_brand_rule *rule,
 			return CLIENT_IDENTITY_SOURCE_URI;
 		break;
 	case CLIENT_IDENTITY_MATCH_HOST:
-		if (flow->http.match && client_identity_match_host(flow->http.host_pos,
-		    flow->http.host_len, rule->keyword, 1))
-			return CLIENT_IDENTITY_SOURCE_HTTP_HOST;
+		if (flow->http.match) {
+			if (!client_identity_match_host(flow->http.host_pos,
+			    flow->http.host_len, rule->keyword, 1))
+				break;
+			if (!rule->uri || !rule->uri[0])
+				return CLIENT_IDENTITY_SOURCE_HTTP_HOST;
+			if (client_identity_contains(flow->http.uri_pos,
+			    flow->http.uri_len, rule->uri))
+				return CLIENT_IDENTITY_SOURCE_HTTP_HOST_URI;
+			break;
+		}
+		/* SNI alone cannot satisfy a required HTTP URI. */
+		if (rule->uri && rule->uri[0])
+			break;
 		if (flow->https.match && client_identity_match_host(flow->https.url_pos,
 		    flow->https.url_len, rule->keyword, 0))
 			return CLIENT_IDENTITY_SOURCE_TLS_SNI;
@@ -124,7 +153,7 @@ client_identity_match_rule(const struct client_brand_rule *rule,
 	return CLIENT_IDENTITY_SOURCE_NONE;
 }
 
-static const char *client_identity_match_os(const flow_info_t *flow)
+static const char *client_identity_match_os(const flow_info_t *flow, int pending)
 {
 	const char *ua = flow->http.ua_pos;
 	int len = flow->http.ua_len;
@@ -136,7 +165,6 @@ static const char *client_identity_match_os(const flow_info_t *flow)
 		{ "iPhone", "ios" },
 		{ "iPad", "ios" },
 		{ "iPod", "ios" },
-		{ "Android", "android" },
 		{ "Windows NT", "windows" },
 		{ "CrOS", "chromeos" },
 		{ "Macintosh", "macos" },
@@ -145,7 +173,12 @@ static const char *client_identity_match_os(const flow_info_t *flow)
 	};
 	int i;
 
-	if (!flow->http.match)
+	if (!flow->http.match || !ua || len <= 0)
+		return NULL;
+	/* A generic Linux probe can precede the Android UA on a different host. */
+	if (client_identity_contains(ua, len, "Android"))
+		return "android";
+	if (pending & IDENTITY_CHECK_ANDROID)
 		return NULL;
 	for (i = 0; i < ARRAY_SIZE(rules); i++) {
 		if (client_identity_contains(ua, len, rules[i].keyword))
@@ -158,23 +191,27 @@ void client_identity_observe(const struct client_identity_snapshot *snapshot,
 			     const flow_info_t *flow)
 {
 	const char *brand = NULL;
-	const char *os;
+	const char *os = NULL;
 	enum client_identity_source source = CLIENT_IDENTITY_SOURCE_NONE;
 	af_client_info_t *client;
 	int i;
 
 	if (!CLIENT_IDENTITY_ENABLED || !snapshot->pending ||
 	    flow->l4_protocol != IPPROTO_TCP ||
+	    (!flow->http.match && !flow->https.match) ||
 	    !client_identity_window_remaining(snapshot->create_jiffies))
 		return;
-	for (i = 0; i < ARRAY_SIZE(client_brand_rules); i++) {
-		source = client_identity_match_rule(&client_brand_rules[i], flow);
-		if (source != CLIENT_IDENTITY_SOURCE_NONE) {
-			brand = client_brand_rules[i].brand;
-			break;
+	if (snapshot->pending & (IDENTITY_NEED_OS | IDENTITY_CHECK_ANDROID))
+		os = client_identity_match_os(flow, snapshot->pending);
+	if (snapshot->pending & IDENTITY_NEED_BRAND) {
+		for (i = 0; i < ARRAY_SIZE(client_brand_rules); i++) {
+			source = client_identity_match_rule(&client_brand_rules[i], flow);
+			if (source != CLIENT_IDENTITY_SOURCE_NONE) {
+				brand = client_brand_rules[i].brand;
+				break;
+			}
 		}
 	}
-	os = client_identity_match_os(flow);
 	if (!brand && !os)
 		return;
 	AF_CLIENT_LOCK_W();
@@ -185,7 +222,8 @@ void client_identity_observe(const struct client_identity_snapshot *snapshot,
 			client->identity.brand = brand;
 			client->identity.brand_source = source;
 		}
-		if (!client->identity.os && os)
+		if (os && (!client->identity.os ||
+		    (!strcmp(client->identity.os, "linux") && !strcmp(os, "android"))))
 			client->identity.os = os;
 	}
 	AF_CLIENT_UNLOCK_W();
@@ -200,6 +238,8 @@ const char *client_identity_source_name(enum client_identity_source source)
 		return "uri";
 	case CLIENT_IDENTITY_SOURCE_HTTP_HOST:
 		return "http_host";
+	case CLIENT_IDENTITY_SOURCE_HTTP_HOST_URI:
+		return "http_host_uri";
 	case CLIENT_IDENTITY_SOURCE_TLS_SNI:
 		return "tls_sni";
 	default:

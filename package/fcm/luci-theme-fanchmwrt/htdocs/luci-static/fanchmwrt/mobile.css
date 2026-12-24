@@ -443,3 +443,7 @@
 		margin: .125em;
 	}
 }
+@media (max-width: 767.98px) {
+	.top-user-dropdown .theme-settings-item { display: none; }
+}
+

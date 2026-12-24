@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-  <path d="M4.5 6.5A2.5 2.5 0 0 1 7 4h3.1c.7 0 1.3.3 1.8.8l1.1 1.1c.3.3.7.5 1.2.5H17a2.5 2.5 0 0 1 2.5 2.5v.8H4.5V6.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-  <path d="M4 9.5h16.2c.8 0 1.4.7 1.2 1.5l-1.3 6.4A3.1 3.1 0 0 1 17 20H6.9a3.1 3.1 0 0 1-3.1-2.6l-1-5.5A2 2 0 0 1 4 9.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-  <path d="M8.2 14.7h7.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+<!-- ByteDance IconPark, source/Office/folder-open.svg (Apache-2.0, see LICENSE-IconPark.txt).
+     Adapted for FanchmWrt with monochrome strokes and sidebar line weight. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round">
+	<path d="M4 9V41L9 21H39.5V15C39.5 13.8954 38.6046 13 37.5 13H24L19 7H6C4.89543 7 4 7.89543 4 9Z"/>
+	<path d="M40 41L44 21H8.8125L4 41H40Z"/>
 </svg>

@@ -4,9 +4,10 @@
 
 #include "fwx.h"
 
-#define CLIENT_IDENTITY_ENABLED 0
+#define CLIENT_IDENTITY_ENABLED 1
 #define CLIENT_IDENTITY_WINDOW_SECONDS 180
 #define CLIENT_IDENTITY_MODEL_LEN 64
+#define CLIENT_PROBE_URI "/generate_204"
 
 enum client_identity_match_type {
 	CLIENT_IDENTITY_MATCH_UA,
@@ -20,12 +21,14 @@ enum client_identity_source {
 	CLIENT_IDENTITY_SOURCE_URI,
 	CLIENT_IDENTITY_SOURCE_HTTP_HOST,
 	CLIENT_IDENTITY_SOURCE_TLS_SNI,
+	CLIENT_IDENTITY_SOURCE_HTTP_HOST_URI,
 };
 
 struct client_brand_rule {
 	const char *brand;
 	enum client_identity_match_type match_type;
 	const char *keyword;
+	const char *uri; /* Optional URI keyword for a HOST rule. */
 };
 
 struct client_identity {

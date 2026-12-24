@@ -7,7 +7,29 @@
 
 <link rel="stylesheet" href="{{ media }}/login.css">
 
-<section hidden>
+{%
+	let login = {};
+	try {
+		login = ubus.call('uci', 'get', { config: 'fanchmwrt', section: 'login' })?.values ?? {};
+	}
+	catch (e) { login = {}; }
+	let image = type(login.wallpaper) == 'string' && match(login.wallpaper, /^login_bg_[0-9]+\.(jpg|jpeg|png|webp|avif)$/) ? login.wallpaper : '';
+%}
+{% if (image): %}
+<link rel="preload" as="image" href="{{ dispatcher.build_url('fanchmwrt_login', 'background') }}?v={{ image }}">
+{% endif %}
+<section hidden id="fw-login-content"
+	data-login-title="{{ entityencode(type(login.title) == 'string' && length(login.title) <= 64 ? login.title : '', true) }}"
+	data-background-color="{{ entityencode(login.background_color ?? '', true) }}"
+	data-text-color="{{ entityencode(login.text_color ?? '', true) }}"
+	data-input-color="{{ entityencode(login.input_color ?? '', true) }}"
+	data-input-text-color="{{ entityencode(login.input_text_color ?? '', true) }}"
+	data-button-color="{{ entityencode(login.button_color ?? '', true) }}"
+	data-button-text-color="{{ entityencode(login.button_text_color ?? '', true) }}"
+	data-opacity="{{ entityencode(login.opacity ?? '', true) }}"
+	data-input-opacity="{{ entityencode(login.input_opacity || login.opacity || '', true) }}"
+	data-blur="{{ entityencode(login.blur ?? '', true) }}"
+	data-wallpaper="{{ image }}">
 	<form method="post" class="cbi-map">
 		<div class="cbi-section">
 			<div class="cbi-section-node">

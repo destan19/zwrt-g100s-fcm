@@ -23,6 +23,7 @@
 #include <linux/netfilter_ipv6.h>
 #include <linux/ipv6.h>
 #include <linux/inet.h>
+#include <linux/inetdevice.h>
 #include <linux/in6.h>
 #include <linux/timer.h>
 #include <linux/ktime.h>
@@ -72,6 +73,7 @@ u_int32_t fwx_log_level = 3;
 #define MAX_OAF_NETLINK_MSG_LEN 1024
 #define MAX_AF_SUPPORT_DATA_LEN 4096
 #define AF_AC_CHARSET_SIZE 256
+#define FWX_CT_MATCH_DNS 0x4
 
 
 int af_match_port(port_info_t *info, int port);
@@ -659,6 +661,7 @@ static af_feature_node_t *af_match_url_feature_ac(flow_info_t *flow, af_ac_match
 		}
 		node = af_match_url_text_ac(flow, stat, host_buf, host_len, 0);
 		if (node) {
+			flow->dns_feature_match = 1;
 			AF_LMT_INFO("match dns domain:%s, appid=%d\n", host_buf, node->app_id);
 			return node;
 		}
@@ -690,6 +693,7 @@ static af_feature_node_t *af_match_dns_regex_feature(flow_info_t *flow, af_ac_ma
 				stat->fallback_checks++;
 			}
 			if (regexp_match(node->host_url, domain_buf)) {
+				flow->dns_feature_match = 1;
 				AF_LMT_INFO("match dns domain:%s	 reg = %s, appid=%d\n",
 						 domain_buf, node->host_url, node->app_id);
 				return node;
@@ -1705,6 +1709,7 @@ int af_match_by_url(flow_info_t *flow, af_feature_node_t *node)
 				continue;
 			if (strlen(reg_url_buf) > 0 && regexp_match(node->host_url, reg_url_buf))
 			{
+				flow->dns_feature_match = 1;
 				AF_DEBUG("match dns domain:%s	 reg = %s, appid=%d\n",
 						 reg_url_buf, node->host_url, node->app_id);
 				return AF_TRUE;
@@ -2128,7 +2133,8 @@ int dpi_main(flow_info_t *flow)
 {
 	dpi_http_proto(flow);
 	dpi_https_proto(flow);
-	dpi_dns_proto(flow);
+	if (READ_ONCE(g_dns_filter))
+		dpi_dns_proto(flow);
 	if (TEST_MODE())
 		dump_flow_info(flow);
 
@@ -2136,8 +2142,8 @@ int dpi_main(flow_info_t *flow)
 	return 0;
 }
 
-static int prepare_flow_dpi(struct sk_buff *skb, flow_info_t *flow,
-			   u_int8_t *allocated)
+static int prepare_flow_payload(struct sk_buff *skb, flow_info_t *flow,
+			       u_int8_t *allocated)
 {
 	int offset;
 	unsigned char *data;
@@ -2154,8 +2160,54 @@ static int prepare_flow_dpi(struct sk_buff *skb, flow_info_t *flow,
 		flow->l4_data = data;
 		*allocated = 1;
 	}
+	return 0;
+}
+
+static int prepare_flow_dpi(struct sk_buff *skb, flow_info_t *flow,
+			   u_int8_t *allocated)
+{
+	if (prepare_flow_payload(skb, flow, allocated))
+		return -1;
 	dpi_main(flow);
 	return 0;
+}
+
+static void process_client_identity(struct sk_buff *skb, flow_info_t *flow,
+				    const struct client_identity_snapshot *snapshot,
+				    int dpi_done, u_int8_t *allocated)
+{
+	const http_proto_t *http = &flow->http;
+	const int prefix_len = sizeof(CLIENT_PROBE_URI) - 1;
+	const int debug = READ_ONCE(identity_debug);
+
+	if ((!snapshot->pending && !debug) || flow->l4_protocol != IPPROTO_TCP)
+		return;
+	if (!dpi_done) {
+		/* Keep checking 204 probes even when cached flows or packet limits skip DPI. */
+		char buf[sizeof("OPTIONS " CLIENT_PROBE_URI) - 1];
+		const char *head, *space;
+
+		if (flow->l4_len < (int)sizeof(buf))
+			return;
+		head = skb_header_pointer(skb, flow->l4_data - skb->data, sizeof(buf), buf);
+		if (!head)
+			return;
+		space = memchr(head, ' ', sizeof(buf) - prefix_len);
+		if (!space || memcmp(space + 1, CLIENT_PROBE_URI, prefix_len))
+			return;
+		if (prepare_flow_payload(skb, flow, allocated))
+			return;
+		dpi_http_proto(flow);
+	}
+	if (snapshot->pending)
+		client_identity_observe(snapshot, flow);
+	if (!debug || !http->match || !http->uri_pos || http->uri_len < prefix_len ||
+	    memcmp(http->uri_pos, CLIENT_PROBE_URI, prefix_len))
+		return;
+	pr_info("fwx identity: mac=%pM host=%.*s uri=%.*s ua=%.*s\n",
+		snapshot->mac, min(http->host_len, 255), http->host_pos ?: "",
+		min(http->uri_len, 256), http->uri_pos,
+		min(http->ua_len, 256), http->ua_pos ?: "");
 }
 
 void af_get_smac(struct sk_buff *skb, u_int8_t *smac)
@@ -2272,6 +2324,33 @@ u_int32_t check_app_action_changed(int action, u_int32_t app_id, af_client_info_
 	return changed;
 }
 
+static bool bypass_lan_source(struct net_device *dev, __be32 src, __be32 dst)
+{
+	struct in_device *in_dev;
+	struct in_ifaddr *ifa;
+	bool match = false;
+
+	rcu_read_lock();
+	in_dev = __in_dev_get_rcu(dev);
+	if (!in_dev)
+		goto out;
+#ifdef in_dev_for_each_ifa_rcu
+	in_dev_for_each_ifa_rcu(ifa, in_dev) {
+#else
+	for (ifa = rcu_dereference(in_dev->ifa_list); ifa; ifa = rcu_dereference(ifa->ifa_next)) {
+#endif
+		if (src == ifa->ifa_local || dst == ifa->ifa_local) {
+			match = false;
+			break;
+		}
+		if (ifa->ifa_mask && !((src ^ ifa->ifa_local) & ifa->ifa_mask))
+			match = true;
+	}
+out:
+	rcu_read_unlock();
+	return match;
+}
+
 u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 {
 	flow_info_t flow;
@@ -2287,9 +2366,7 @@ u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 
 	if (!skb || !dev)
 		return NF_ACCEPT;
-	if (0 == fwx_lan_ip || 0 == fwx_lan_mask)
-		return NF_ACCEPT;
-	if (strstr(dev->name, "docker"))
+	if (!fwx_is_lan_device(dev->name))
 		return NF_ACCEPT;
 
 	memset((char *)&flow, 0x0, sizeof(flow_info_t));
@@ -2300,17 +2377,9 @@ u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 
 	if (flow.src || flow.dst)
 	{
-		if (fwx_lan_ip == flow.src || fwx_lan_ip == flow.dst)
-		{
+		if (af_check_bcast_ip(&flow) || af_match_local_packet(&flow) ||
+		    !bypass_lan_source(dev, flow.src, flow.dst))
 			return NF_ACCEPT;
-		}
-		if (af_check_bcast_ip(&flow) || af_match_local_packet(&flow))
-			return NF_ACCEPT;
-
-		if ((flow.src & fwx_lan_mask) != (fwx_lan_ip & fwx_lan_mask))
-		{
-			return NF_ACCEPT;
-		}
 	}
 	else
 	{
@@ -2350,10 +2419,15 @@ u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 	    !prepare_flow_dpi(skb, &flow, &malloc_data)) {
 		dpi_done = 1;
 		conn->client_hello = flow.client_hello;
-		client_identity_observe(&identity_snapshot, &flow);
 	}
 
 
+	if (conn->state == AF_CONN_DNS_MATCHED && !READ_ONCE(g_dns_filter)) {
+		conn->app_id = 0;
+		conn->ignore = 0;
+		conn->drop = match_mac_filter_rule(client) ? 1 : 0;
+		conn->state = AF_CONN_NEW;
+	}
 	if (conn->app_id == 0 && conn->drop == 1){
 		//send_reset_packet(skb, &flow);
 		ret = NF_DROP;
@@ -2378,6 +2452,7 @@ u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 		}
 		if (!dpi_done && prepare_flow_dpi(skb, &flow, &malloc_data) < 0)
 			goto out;
+		dpi_done = 1;
 		app_dpi = 1;
 		conn->client_hello = flow.client_hello;
 		if (!is_record_whitelist) {
@@ -2400,7 +2475,7 @@ u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 					conn->ignore = 0;
 				}
 	 		}
-			conn->state = AF_CONN_DPI_FINISHED;
+			conn->state = flow.dns_feature_match ? AF_CONN_DNS_MATCHED : AF_CONN_DPI_FINISHED;
 			if (!conn->ignore && !is_record_whitelist)
 				af_update_active_app_list(client, &flow);
 			if (match_app_filter_rule(flow.app_id, client)) {
@@ -2439,6 +2514,7 @@ u_int32_t fwx_hook_bypass_handle(struct sk_buff *skb, struct net_device *dev)
 	}
 
 out:
+	process_client_identity(skb, &flow, &identity_snapshot, dpi_done, &malloc_data);
 	if (malloc_data)
 	{
 		if (flow.l4_data)
@@ -2465,7 +2541,7 @@ u_int32_t fwx_hook_gateway_handle(struct sk_buff *skb, struct net_device *dev)
 	int is_record_whitelist = 0;
 	int dpi_done = 0;
 	struct client_identity_snapshot identity_snapshot = {0};
-	if (!skb || !dev || !strstr(dev->name, g_lan_ifname))
+	if (!skb || !dev || !fwx_is_lan_device(dev->name))
 		return NF_ACCEPT;
 
 	memset((char *)&flow, 0x0, sizeof(flow_info_t));
@@ -2506,13 +2582,16 @@ u_int32_t fwx_hook_gateway_handle(struct sk_buff *skb, struct net_device *dev)
 			total_packets = (unsigned long long)atomic64_read(&acct->counter[IP_CT_DIR_ORIGINAL].packets) +
 				(unsigned long long)atomic64_read(&acct->counter[IP_CT_DIR_REPLY].packets);
 			if (total_packets <= MAX_DPI_PKT_NUM &&
-			    !prepare_flow_dpi(skb, &flow, &malloc_data)) {
+			    !prepare_flow_dpi(skb, &flow, &malloc_data))
 				dpi_done = 1;
-				client_identity_observe(&identity_snapshot, &flow);
-			}
 		}
 	}
 
+	if ((ct->fwx_data.match_status & FWX_CT_MATCH_DNS) && !READ_ONCE(g_dns_filter)) {
+		ct->fwx_data.app_id = 0;
+		ct->fwx_data.action = match_mac_filter_rule(client) ? 1 : 0;
+		ct->fwx_data.match_status &= ~(FWX_CT_MATCH_DNS | 0x1);
+	}
 	if (ct->fwx_data.app_id != 0)
 	{
 		app_id = ct->fwx_data.app_id;
@@ -2580,6 +2659,7 @@ u_int32_t fwx_hook_gateway_handle(struct sk_buff *skb, struct net_device *dev)
 
 	if (!dpi_done && prepare_flow_dpi(skb, &flow, &malloc_data) < 0)
 		goto out;
+	dpi_done = 1;
 
 	if (!is_record_whitelist) {
 		update_url_visiting_info(client, &flow);
@@ -2593,6 +2673,8 @@ u_int32_t fwx_hook_gateway_handle(struct sk_buff *skb, struct net_device *dev)
 
 
 	if (fwx_match_feature(&flow)){
+		if (flow.dns_feature_match)
+			ct->fwx_data.match_status |= FWX_CT_MATCH_DNS;
 		ct->fwx_data.app_id = flow.app_id;
 		if (flow.app_id < 1000){
 			flow.ignore = 1;
@@ -2660,6 +2742,7 @@ u_int32_t fwx_hook_gateway_handle(struct sk_buff *skb, struct net_device *dev)
 					&flow.src, flow.sport, &flow.dst, flow.dport, skb->len, flow.app_id);
 	}
 out:
+	process_client_identity(skb, &flow, &identity_snapshot, dpi_done, &malloc_data);
 	if (malloc_data)
 	{
 		if (flow.l4_data)

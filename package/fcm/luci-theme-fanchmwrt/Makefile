@@ -7,8 +7,14 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=FanchmWrt Theme (default)
-LUCI_DEPENDS:=+luci-base +@LUCI_LANG_zh_Hans +luci-i18n-base-zh-cn
-PKG_LICENSE:=Apache-2.0
+LUCI_DEPENDS:=+luci-base +luci-compat +@LUCI_LANG_zh_Hans +luci-i18n-base-zh-cn
+# Preserve modern media queries and container units in the mobile styles.
+LUCI_MINIFY_CSS:=0
+PKG_LICENSE:=Apache-2.0 CC-BY-4.0
+
+define Package/luci-theme-fanchmwrt/conffiles
+/etc/config/fanchmwrt
+endef
 
 define Package/luci-theme-fanchmwrt/postrm
 #!/bin/sh
